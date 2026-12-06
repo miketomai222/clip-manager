@@ -40,6 +40,17 @@ def _format_timestamp(ts: float) -> str:
         return time.strftime("%b %d", time.localtime(ts))
 
 
+TOOLTIP_MAX_CHARS = 500
+
+
+def _tooltip_preview(content: str, limit: int = TOOLTIP_MAX_CHARS) -> str:
+    """Return up to `limit` chars of content for a hover tooltip."""
+    text = content.strip()
+    if len(text) > limit:
+        return text[:limit].rstrip() + "…"
+    return text
+
+
 class ClipRow(Gtk.Box):
     """A single row in the clip list."""
 
@@ -73,6 +84,11 @@ class ClipRow(Gtk.Box):
         content_label.set_ellipsize(Pango.EllipsizeMode.END)
         content_label.set_max_width_chars(80)
         self.append(content_label)
+
+        # Hover tooltip with a longer preview (newlines preserved)
+        tooltip = _tooltip_preview(content)
+        if tooltip:
+            self.set_tooltip_text(tooltip)
 
         # Timestamp
         ts = clip_data.get("timestamp", 0)
