@@ -17,6 +17,22 @@ from clip_common.types import DBUS_BUS_NAME, DBUS_INTERFACE, DBUS_OBJECT_PATH
 
 logger = logging.getLogger(__name__)
 
+# Width in pixels of the invisible grab zone along each window edge
+RESIZE_BORDER = 6
+MIN_WIDTH = 300
+MIN_HEIGHT = 200
+
+_EDGE_CURSORS = {
+    Gdk.SurfaceEdge.NORTH_WEST: "nw-resize",
+    Gdk.SurfaceEdge.NORTH: "n-resize",
+    Gdk.SurfaceEdge.NORTH_EAST: "ne-resize",
+    Gdk.SurfaceEdge.WEST: "w-resize",
+    Gdk.SurfaceEdge.EAST: "e-resize",
+    Gdk.SurfaceEdge.SOUTH_WEST: "sw-resize",
+    Gdk.SurfaceEdge.SOUTH: "s-resize",
+    Gdk.SurfaceEdge.SOUTH_EAST: "se-resize",
+}
+
 
 def _get_daemon_proxy():
     """Get a D-Bus proxy to the clip-manager daemon."""
@@ -108,11 +124,15 @@ class ClipManagerWindow(Gtk.ApplicationWindow):
         self._search_timeout_id = None
         self._focus_check_id = None
         self._closed = False
+        # True while the compositor owns an edge-drag resize; focus loss
+        # during that grab must not close the popup.
+        self._resizing = False
 
         # Window setup - popup style
         self.set_default_size(600, 450)
-        self.set_resizable(False)
+        self.set_resizable(True)
         self.set_decorated(False)
+        self.set_size_request(MIN_WIDTH, MIN_HEIGHT)
 
         # Main vertical box
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -147,6 +167,19 @@ class ClipManagerWindow(Gtk.ApplicationWindow):
         key_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_controller.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_controller)
+
+        # Edge-drag resizing (window is undecorated, so no built-in handles)
+        resize_click = Gtk.GestureClick()
+        resize_click.set_button(Gdk.BUTTON_PRIMARY)
+        resize_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        resize_click.connect("pressed", self._on_resize_pressed)
+        self.add_controller(resize_click)
+
+        resize_motion = Gtk.EventControllerMotion()
+        resize_motion.connect("enter", self._on_pointer_returned)
+        resize_motion.connect("motion", self._on_resize_motion)
+        resize_motion.connect("leave", lambda _c: self.set_cursor(None))
+        self.add_controller(resize_motion)
 
         # Focus controller - close on focus loss
         focus_controller = Gtk.EventControllerFocus()
@@ -188,6 +221,66 @@ class ClipManagerWindow(Gtk.ApplicationWindow):
             Gdk.Display.get_default(),
             provider,
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        )
+
+    def _edge_at(self, x: float, y: float):
+        """Return the Gdk.SurfaceEdge under (x, y) in window coords, or None."""
+        w, h = self.get_width(), self.get_height()
+        b = RESIZE_BORDER
+        left, right = x < b, x >= w - b
+        top, bottom = y < b, y >= h - b
+        if top and left:
+            return Gdk.SurfaceEdge.NORTH_WEST
+        if top and right:
+            return Gdk.SurfaceEdge.NORTH_EAST
+        if bottom and left:
+            return Gdk.SurfaceEdge.SOUTH_WEST
+        if bottom and right:
+            return Gdk.SurfaceEdge.SOUTH_EAST
+        if top:
+            return Gdk.SurfaceEdge.NORTH
+        if bottom:
+            return Gdk.SurfaceEdge.SOUTH
+        if left:
+            return Gdk.SurfaceEdge.WEST
+        if right:
+            return Gdk.SurfaceEdge.EAST
+        return None
+
+    def _on_pointer_returned(self, *_args):
+        """Pointer events reach us again, so any compositor resize grab is over."""
+        self._end_resize()
+
+    def _end_resize(self):
+        if not self._resizing:
+            return
+        self._resizing = False
+        # Focus may really have moved elsewhere during the resize; re-check.
+        if not self._closed and self._focus_check_id is None and not self.is_active():
+            self._focus_check_id = GLib.timeout_add(100, self._check_focus)
+
+    def _on_resize_motion(self, controller, x, y):
+        self._end_resize()
+        edge = self._edge_at(x, y)
+        self.set_cursor_from_name(_EDGE_CURSORS[edge] if edge is not None else None)
+
+    def _on_resize_pressed(self, gesture, n_press, x, y):
+        edge = self._edge_at(x, y)
+        if edge is None:
+            return
+        surface = self.get_surface()
+        if surface is None:
+            return
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._resizing = True
+        sx, sy = self.get_surface_transform()
+        surface.begin_resize(
+            edge,
+            gesture.get_current_event_device(),
+            gesture.get_current_button(),
+            x + sx,
+            y + sy,
+            gesture.get_current_event_time(),
         )
 
     def _get_daemon(self):
@@ -390,9 +483,17 @@ class ClipManagerWindow(Gtk.ApplicationWindow):
         self._focus_check_id = GLib.timeout_add(100, self._check_focus)
 
     def _check_focus(self):
-        self._focus_check_id = None
         if self._closed:
+            self._focus_check_id = None
             return False
+        if self._resizing:
+            # Compositor resize grab in progress: keep polling until it ends.
+            if self.is_active():
+                self._resizing = False
+                self._focus_check_id = None
+                return False
+            return True
+        self._focus_check_id = None
         if not self.is_active():
             self._close_window()
         return False
